@@ -81,6 +81,10 @@ on:
         required: true
       SHARED_REPO_TOKEN:
         required: false
+      TELEGRAM_BOT_TOKEN:
+        required: false
+      TELEGRAM_CHAT_ID:
+        required: false
 
 jobs:
   deploy:
@@ -224,3 +228,72 @@ jobs:
               exit 1
             fi
           fi
+
+      - name: Send Telegram Notification
+        if: always()
+        env:
+          STATUS: ${{ job.status }}
+          BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          REPO_NAME: ${{ github.repository }}
+          WORKFLOW_NAME: ${{ github.workflow }}
+          BRANCH_NAME: ${{ github.ref_name }}
+          ACTOR: ${{ github.actor }}
+          COMMIT_MSG: ${{ github.event.head_commit.message }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          python3 - << 'PY'
+          import os, sys, urllib.request, json, html
+
+          bot_token = os.getenv("BOT_TOKEN", "").strip()
+          chat_id = os.getenv("CHAT_ID", "").strip()
+          if not bot_token or not chat_id:
+              print("Notice: TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID not provided; skipping notification.")
+              sys.exit(0)
+
+          status = os.getenv("STATUS", "unknown")
+          is_success = status.lower() == "success"
+          repo = html.escape(os.getenv("REPO_NAME", "-"))
+          wf = html.escape(os.getenv("WORKFLOW_NAME", "-"))
+          branch = html.escape(os.getenv("BRANCH_NAME", "-"))
+          actor = html.escape(os.getenv("ACTOR", "-"))
+          commit_raw = os.getenv("COMMIT_MSG", "-").strip()
+          commit_msg = commit_raw.splitlines()[0] if commit_raw else "-"
+          if len(commit_msg) > 100:
+              commit_msg = commit_msg[:97] + "..."
+          esc_commit = html.escape(commit_msg)
+          run_url = os.getenv("RUN_URL", "")
+
+          header = "<b>[GITHUB ACTION: SUKSES]</b>" if is_success else "<b>[GITHUB ACTION: GAGAL]</b>"
+          btn_text = "[Buka Log GitHub Action]" if is_success else "[Buka Log & Telusuri Error]"
+          lines = [
+              header,
+              f"<b>Repository:</b> {repo}",
+              f"<b>Workflow:</b> {wf}",
+              f"<b>Branch:</b> {branch}",
+              f"<b>Pemicu:</b> {actor}",
+              f"<b>Commit:</b> {esc_commit}",
+          ]
+          if not is_success:
+              lines.append(f"<b>Status:</b> {html.escape(status.capitalize())}")
+
+          payload = {
+              "chat_id": chat_id,
+              "text": "\n".join(lines),
+              "parse_mode": "HTML",
+              "disable_web_page_preview": True,
+          }
+          if run_url:
+              payload["reply_markup"] = {"inline_keyboard": [[{"text": btn_text, "url": run_url}]]}
+
+          req = urllib.request.Request(
+              f"https://api.telegram.org/bot{bot_token}/sendMessage",
+              data=json.dumps(payload).encode("utf-8"),
+              headers={"Content-Type": "application/json"},
+          )
+          try:
+              with urllib.request.urlopen(req, timeout=10):
+                  pass
+          except Exception as e:
+              print(f"Telegram notification error: {e}")
+          PY
