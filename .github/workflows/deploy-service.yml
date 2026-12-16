@@ -1,0 +1,226 @@
+name: Reusable Deploy Service (GHCR + Forced-Command SSH)
+
+on:
+  workflow_call:
+    inputs:
+      service:
+        description: "Target service name passed to the remote forced-command deploy script"
+        required: true
+        type: string
+      image_name:
+        description: "Full container image name without tag (e.g. ghcr.io/<org>/<repo>)"
+        required: true
+        type: string
+      health_path:
+        description: "Public health check URL expected to return HTTP 200 after deploy"
+        required: true
+        type: string
+      context:
+        description: "Docker build context path relative to the caller repository root"
+        required: false
+        type: string
+        default: "."
+      dockerfile:
+        description: "Dockerfile path relative to the caller repository root"
+        required: false
+        type: string
+        default: "Dockerfile"
+      shared_repo:
+        description: "Optional private/shared library repository (<owner>/<repo>) to check out"
+        required: false
+        type: string
+        default: ""
+      shared_dir:
+        description: "Destination directory name for shared_repo inside the build context"
+        required: false
+        type: string
+        default: "shared"
+      go_version:
+        description: "Optional Go version for pre-build tests (leave empty for non-Go services)"
+        required: false
+        type: string
+        default: ""
+      test_cmd:
+        description: "Optional pre-build test command run in the repository root"
+        required: false
+        type: string
+        default: ""
+      build_args:
+        description: "Optional newline-separated KEY=VALUE non-secret Docker build-args"
+        required: false
+        type: string
+        default: ""
+      extra_check_url:
+        description: "Optional secondary POST smoke-check URL (e.g. auth endpoint)"
+        required: false
+        type: string
+        default: ""
+      extra_check_body:
+        description: "Optional JSON request body for extra_check_url"
+        required: false
+        type: string
+        default: "{}"
+      extra_check_status:
+        description: "Expected HTTP status code for extra_check_url"
+        required: false
+        type: string
+        default: "401"
+      environment_name:
+        description: "Optional GitHub Environment name (leave empty for private repos on Free orgs)"
+        required: false
+        type: string
+        default: ""
+    secrets:
+      SSH_HOST:
+        required: true
+      SSH_USER:
+        required: true
+      SSH_PRIVATE_KEY:
+        required: true
+      SSH_KNOWN_HOSTS:
+        required: true
+      SHARED_REPO_TOKEN:
+        required: false
+
+jobs:
+  deploy:
+    name: Build & Deploy ${{ inputs.service }}
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    concurrency:
+      group: svc-deploy-${{ inputs.service }}
+      cancel-in-progress: false
+    environment: ${{ inputs.environment_name }}
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Checkout Service
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          path: app/server
+          persist-credentials: false
+
+      - name: Checkout Shared Library
+        if: ${{ inputs.shared_repo != '' }}
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: ${{ inputs.shared_repo }}
+          path: ${{ inputs.shared_dir }}
+          token: ${{ secrets.SHARED_REPO_TOKEN || github.token }}
+          persist-credentials: false
+
+      - name: Setup Go
+        if: ${{ inputs.go_version != '' }}
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: ${{ inputs.go_version }}
+          cache: true
+          cache-dependency-path: app/server/go.sum
+
+      - name: Run Pre-Build Tests
+        if: ${{ inputs.test_cmd != '' }}
+        working-directory: app/server
+        env:
+          TEST_CMD: ${{ inputs.test_cmd }}
+        run: bash -euo pipefail -c "$TEST_CMD"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Stage Shared Library into Build Context
+        if: ${{ inputs.shared_repo != '' }}
+        env:
+          CTX_DIR: ${{ inputs.context }}
+          SHARED_DIR: ${{ inputs.shared_dir }}
+        run: |
+          rm -rf "${SHARED_DIR}/.git"
+          rm -rf "app/server/${CTX_DIR}/${SHARED_DIR}"
+          cp -r "${SHARED_DIR}" "app/server/${CTX_DIR}/${SHARED_DIR}"
+
+      - name: Build and Push Immutable Image to GHCR
+        uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25 # v5.4.0
+        with:
+          context: app/server/${{ inputs.context }}
+          file: app/server/${{ inputs.dockerfile }}
+          platforms: linux/amd64
+          push: true
+          # provenance: false and no type=gha cache export to avoid slow/hanging Buildx cache uploads
+          provenance: false
+          build-args: ${{ inputs.build_args }}
+          tags: |
+            ${{ inputs.image_name }}:${{ github.sha }}
+            ${{ inputs.image_name }}:prod
+
+      - name: Deploy Immutable SHA via Forced-Command SSH
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          SSH_HOST: ${{ secrets.SSH_HOST }}
+          SSH_USER: ${{ secrets.SSH_USER }}
+          SSH_KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
+          TARGET_SERVICE: ${{ inputs.service }}
+        run: |
+          set -euo pipefail
+          for var in SSH_PRIVATE_KEY SSH_HOST SSH_USER SSH_KNOWN_HOSTS; do
+            if [ -z "${!var:-}" ]; then
+              echo "::error::Required secret ${var} is missing!"
+              exit 1
+            fi
+          done
+
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "$SSH_PRIVATE_KEY" | tr -d '\r' > ~/.ssh/id_deploy
+          chmod 600 ~/.ssh/id_deploy
+          printf '%s\n' "$SSH_KNOWN_HOSTS" | tr -d '\r' > ~/.ssh/known_hosts
+          chmod 644 ~/.ssh/known_hosts
+
+          ssh \
+            -i ~/.ssh/id_deploy \
+            -o IdentitiesOnly=yes \
+            -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile=~/.ssh/known_hosts \
+            -o ConnectTimeout=20 \
+            -o ServerAliveInterval=15 \
+            -o ServerAliveCountMax=4 \
+            "${SSH_USER}@${SSH_HOST}" \
+            "${TARGET_SERVICE} ${GITHUB_SHA}"
+
+      - name: Cleanup SSH Credentials
+        if: always()
+        run: rm -f ~/.ssh/id_deploy ~/.ssh/known_hosts
+
+      - name: Post-Deploy Smoke Check
+        env:
+          HEALTH_URL: ${{ inputs.health_path }}
+          EXTRA_URL: ${{ inputs.extra_check_url }}
+          EXTRA_BODY: ${{ inputs.extra_check_body }}
+          EXTRA_STATUS: ${{ inputs.extra_check_status }}
+        run: |
+          set -euo pipefail
+          HEALTH_CODE=$(curl -sS --max-time 10 -o /tmp/health.out -w '%{http_code}' "$HEALTH_URL")
+          echo "Public health check: HTTP ${HEALTH_CODE}"
+          if [ "$HEALTH_CODE" != "200" ]; then
+            echo "::error::Public health check failed (HTTP ${HEALTH_CODE})"
+            exit 1
+          fi
+
+          if [ -n "$EXTRA_URL" ]; then
+            EXTRA_CODE=$(curl -sS --max-time 10 -o /tmp/extra.out -w '%{http_code}' \
+              -X POST "$EXTRA_URL" \
+              -H "Content-Type: application/json" \
+              -d "$EXTRA_BODY")
+            echo "Secondary smoke check: HTTP ${EXTRA_CODE}"
+            if [ "$EXTRA_CODE" != "$EXTRA_STATUS" ]; then
+              echo "::error::Secondary check failed: expected HTTP ${EXTRA_STATUS}, got HTTP ${EXTRA_CODE}"
+              exit 1
+            fi
+          fi

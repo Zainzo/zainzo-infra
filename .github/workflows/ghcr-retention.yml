@@ -1,0 +1,130 @@
+name: Reusable GHCR Retention Cleanup
+
+on:
+  workflow_call:
+    inputs:
+      packages:
+        description: "Newline-separated list of '<org> <package_name>' entries to evaluate"
+        required: true
+        type: string
+      keep_count:
+        description: "Number of most recent TAGGED versions to keep per package"
+        required: false
+        type: number
+        default: 10
+      protected_tags:
+        description: "Comma-separated tags/SHAs that must never be deleted (in addition to 'prod')"
+        required: false
+        type: string
+        default: ""
+      dry_run:
+        description: "Report-only mode when true (no versions deleted)"
+        required: false
+        type: boolean
+        default: true
+    secrets:
+      GHCR_TOKEN:
+        required: false
+
+jobs:
+  cleanup:
+    name: Evaluate / Prune Old GHCR Versions
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Evaluate or Prune GHCR Package Versions
+        env:
+          GH_TOKEN: ${{ secrets.GHCR_TOKEN || secrets.GITHUB_TOKEN }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          KEEP_COUNT: ${{ inputs.keep_count }}
+          PROTECTED_TAGS: ${{ inputs.protected_tags }}
+          PACKAGES: ${{ inputs.packages }}
+        run: |
+          python3 - << 'PY'
+          import json, os, urllib.request, urllib.parse
+
+          token = os.environ["GH_TOKEN"]
+          dry_run = os.environ.get("DRY_RUN", "true").lower() == "true"
+          keep_count = int(os.environ.get("KEEP_COUNT", "10"))
+          protected = {"prod"} | {
+              s.strip() for s in os.environ.get("PROTECTED_TAGS", "").split(",") if s.strip()
+          }
+
+          def api_req(url, method="GET"):
+              req = urllib.request.Request(
+                  url,
+                  method=method,
+                  headers={
+                      "Accept": "application/vnd.github+json",
+                      "Authorization": f"Bearer {token}",
+                      "X-GitHub-Api-Version": "2022-11-28",
+                  },
+              )
+              with urllib.request.urlopen(req, timeout=20) as resp:
+                  body = resp.read().decode()
+                  return json.loads(body) if body else None
+
+          def fetch_all_versions(org, enc_pkg):
+              all_versions = []
+              page = 1
+              while True:
+                  url = f"https://api.github.com/orgs/{org}/packages/container/{enc_pkg}/versions?per_page=100&page={page}"
+                  batch = api_req(url) or []
+                  if not batch:
+                      break
+                  all_versions.extend(batch)
+                  if len(batch) < 100:
+                      break
+                  page += 1
+              return all_versions
+
+          def delete_or_report(org, enc_pkg, vid, created, tags, label):
+              if dry_run:
+                  print(f"  WOULD DELETE ({label}) id={vid} created={created} tags={tags}")
+              else:
+                  del_url = f"https://api.github.com/orgs/{org}/packages/container/{enc_pkg}/versions/{vid}"
+                  api_req(del_url, method="DELETE")
+                  print(f"  DELETED      ({label}) id={vid} created={created} tags={tags}")
+
+          print(f"Mode: {'REPORT-ONLY (DRY-RUN)' if dry_run else 'DELETE'} | Keep latest tagged: {keep_count}")
+          for raw in os.environ.get("PACKAGES", "").splitlines():
+              parts = raw.strip().split()
+              if len(parts) != 2:
+                  continue
+              org, pkg = parts
+              enc_pkg = urllib.parse.quote(pkg, safe="")
+              versions = fetch_all_versions(org, enc_pkg)
+
+              untagged = []
+              tagged = []
+              for v in versions:
+                  tags = v.get("metadata", {}).get("container", {}).get("tags", [])
+                  if tags:
+                      tagged.append(v)
+                  else:
+                      untagged.append(v)
+
+              untagged.sort(key=lambda v: v.get("created_at", ""), reverse=True)
+              tagged.sort(key=lambda v: v.get("created_at", ""), reverse=True)
+              print(f"\n=== {org}/{pkg} (total={len(versions)}, tagged={len(tagged)}, untagged={len(untagged)}) ===")
+
+              # 1. Delete untagged versions first
+              for v in untagged:
+                  delete_or_report(org, enc_pkg, v["id"], v.get("created_at", ""), [], "untagged")
+
+              # 2. Apply keep_count ONLY to tagged versions; never delete protected tags
+              for idx, v in enumerate(tagged):
+                  vid = v["id"]
+                  tags = v.get("metadata", {}).get("container", {}).get("tags", [])
+                  created = v.get("created_at", "")
+                  is_protected = any(t in protected for t in tags)
+                  if idx < keep_count or is_protected:
+                      reason = f"top-{keep_count}-tagged" if idx < keep_count else "protected-tag"
+                      print(f"  KEEP         id={vid} created={created} tags={tags} ({reason})")
+                      continue
+                  delete_or_report(org, enc_pkg, vid, created, tags, "old-tagged")
+          PY
