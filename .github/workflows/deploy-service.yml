@@ -268,7 +268,7 @@ jobs:
           btn_text = "[Buka Log GitHub Action]" if is_success else "[Buka Log & Telusuri Error]"
           lines = [
               header,
-              f"<b>Repository:</b> {repo}",
+              f'<b>Repository:</b> <a href="https://github.com/{repo}">{repo}</a>',
               f"<b>Workflow:</b> {wf}",
               f"<b>Branch:</b> {branch}",
               f"<b>Pemicu:</b> {actor}",
